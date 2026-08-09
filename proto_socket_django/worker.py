@@ -21,6 +21,22 @@ class LongRunningTask:
     ack: bool = False
 
 
+def _deliver(on_result, value):
+    """Deliver a result/error to the requester, best-effort.
+
+    The reply path crosses the channel layer (e.g. Redis) towards a client that
+    may already be gone; both can raise. A failed delivery is that one request's
+    problem — logged and dropped — never grounds to kill the worker thread that
+    serves every other request in the process. This exact failure (Redis
+    ConnectionError raised while replying, then raised again in the except
+    branch) is what silently drained worker pools in production.
+    """
+    try:
+        on_result(value)
+    except Exception:
+        traceback.print_exc()
+
+
 class SyncWorker:
     task_queue: queue.Queue = queue.Queue()
 
@@ -47,22 +63,29 @@ class SyncWorker:
             async_message = self.task_queue.get()
             self.check_db()
             try:
-                result = async_message.handler(*async_message.args, **async_message.kwargs)
+                try:
+                    result = async_message.handler(*async_message.args, **async_message.kwargs)
+                except InterfaceError:
+                    traceback.print_exc()
+                    print('restarting worker')
+                    self.thread = threading.Thread(target=self.runner)
+                    self.thread.daemon = True
+                    self.thread.start()
+                    return
+                except Exception as e:
+                    traceback.print_exc()
+                    if forward_exceptions and async_message.ack and async_message.on_result:
+                        from proto_socket_django import FPSReceiverError
+                        _deliver(async_message.on_result, FPSReceiverError(format_exception(e)))
+                    continue
                 if async_message.on_result:
-                    async_message.on_result(result)
-            except InterfaceError:
-                traceback.print_exc()
-                print('restarting worker')
-                self.thread = threading.Thread(target=self.runner)
-                self.thread.setDaemon(True)
-                self.thread.start()
-                return
-            except Exception as e:
-                from proto_socket_django import FPSReceiverError
-                if forward_exceptions and async_message.ack:
-                    async_message.on_result(FPSReceiverError(format_exception(e)))
-                elif not forward_exceptions:
-                    raise
+                    _deliver(async_message.on_result, result)
+            except Exception:
+                # Nothing may kill the worker loop. Before this guard, any exception
+                # escaping the branches above (most commonly the error-reply itself
+                # failing, see _deliver) ended the thread silently: the pool shrank
+                # by one on every such event until no consumer was left and every
+                # continue_async receiver in the process queued forever.
                 traceback.print_exc()
 
 
@@ -94,21 +117,24 @@ class AsyncWorker:
             async_task = AsyncWorker.task_queue.get()
             self.check_db()
             try:
-                # fixme - figure out how to use django channels if we want to use async in a proper way
-                result = asyncio.run(async_task.handler(*async_task.args, **async_task.kwargs))
+                try:
+                    # fixme - figure out how to use django channels if we want to use async in a proper way
+                    result = asyncio.run(async_task.handler(*async_task.args, **async_task.kwargs))
+                except InterfaceError:
+                    traceback.print_exc()
+                    print('restarting worker')
+                    self.thread = threading.Thread(target=self.runner)
+                    self.thread.daemon = True
+                    self.thread.start()
+                    return
+                except Exception as e:
+                    traceback.print_exc()
+                    if forward_exceptions and async_task.ack and async_task.on_result:
+                        from proto_socket_django import FPSReceiverError
+                        _deliver(async_task.on_result, FPSReceiverError(format_exception(e)))
+                    continue
                 if async_task.on_result:
-                    async_task.on_result(result)
-            except InterfaceError:
-                traceback.print_exc()
-                print('restarting worker')
-                self.thread = threading.Thread(target=self.runner)
-                self.thread.daemon = True
-                self.thread.start()
-                return
-            except Exception as e:
-                from proto_socket_django import FPSReceiverError
-                if forward_exceptions and async_task.ack:
-                    async_task.on_result(FPSReceiverError(format_exception(e)))
-                elif not forward_exceptions:
-                    raise
+                    _deliver(async_task.on_result, result)
+            except Exception:
+                # See SyncWorker.runner: the loop must survive everything.
                 traceback.print_exc()
