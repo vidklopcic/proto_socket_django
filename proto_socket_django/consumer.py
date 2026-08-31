@@ -176,6 +176,10 @@ class FPSReceiverError:
         self.code = code
 
 
+class FPSUnauthorizedError(Exception):
+    pass
+
+
 # decorators
 #
 def receive(permissions: List[str] = None, auth: bool = None, whitelist_groups: List[str] = None,
@@ -213,7 +217,7 @@ def receive(permissions: List[str] = None, auth: bool = None, whitelist_groups: 
                         authorized = False
 
                 if not authorized:
-                    raise Exception(user, 'is unauthorized for', message)
+                    raise FPSUnauthorizedError(f'unauthorized for {message.__name__}')
 
                 # call receiver implementation
                 result = method(self, message(message_data, user))
@@ -232,7 +236,10 @@ def receive(permissions: List[str] = None, auth: bool = None, whitelist_groups: 
                 return result
             except Exception as e:
                 if forward_exceptions and message_data.ack:
-                    _handle_result(FPSReceiverError(format_exception(e)))
+                    if isinstance(e, FPSUnauthorizedError):
+                        _handle_result(FPSReceiverError(str(e), 401))
+                    else:
+                        _handle_result(FPSReceiverError(format_exception(e)))
                 elif not forward_exceptions:
                     raise
                 traceback.print_exc()
